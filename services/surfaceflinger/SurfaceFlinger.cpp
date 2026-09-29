@@ -989,6 +989,16 @@ void SurfaceFlinger::init() FTL_FAKE_GUARD(kMainThreadContext) {
     // initializing the Scheduler after configureLocked, once decoupled from DisplayDevice.
     initScheduler(display);
 
+    size_t pendingHotplugCount = 0;
+    {
+        std::lock_guard<std::mutex> hotplugLock(mHotplugMutex);
+        pendingHotplugCount = mPendingHotplugEvents.size();
+    }
+
+    if (pendingHotplugCount > 0) {
+        mScheduler->scheduleConfigure();
+    }
+
     // Start listening after creating the Scheduler, since the listener calls into it.
     mDisplayModeController.setActiveModeListener(
             display::DisplayModeController::ActiveModeListener::make(
