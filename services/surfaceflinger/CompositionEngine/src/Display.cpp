@@ -247,7 +247,6 @@ std::unique_ptr<compositionengine::OutputLayer> Display::createOutputLayer(
         const bool needsMasking = outputFilter.toInternalDisplay || outputFilter.skipScreenshot;
         const bool internalPhysicalDisplay = physicalDisplayId.has_value() &&
                 hwc.getDisplayConnectionType(*physicalDisplayId) == ui::DisplayConnectionType::Internal;
-	ALOGE("InternalphysicalDisplay : %d needsMasking : %d \n",internalPhysicalDisplay,needsMasking);
         if (needsMasking && internalPhysicalDisplay) {
 // QTI_END: 2023-03-06: Display: SF: Squash commit of SF Extensions.
             QtiOutputExtension::qtiSetLayerAsMask(mIdVariant, outputLayer->getHwcLayer()->getId());
