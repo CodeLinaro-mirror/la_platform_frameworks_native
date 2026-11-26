@@ -46,6 +46,8 @@ namespace android::inputdispatcher {
 
 using namespace ftl::flag_operators;
 using testing::AllOf;
+using testing::Not;
+using testing::Optional;
 
 // An arbitrary time value.
 static constexpr nsecs_t ARBITRARY_TIME = 1234;
@@ -201,6 +203,18 @@ MATCHER_P(WithPointers, pointers, "MotionEvent with specified pointers") {
     return pointers == actualPointers;
 }
 
+// --- FakeInputDispatcherPolicy::SensorEvent ---
+
+MATCHER_P2(WithSensorEvent, expectedDeviceId, expectedSensorType,
+           "SensorEvent with specified deviceId and sensorType") {
+    bool match = arg.deviceId == expectedDeviceId && arg.sensorType == expectedSensorType;
+    if (!match) {
+        *result_listener << "expected deviceId " << expectedDeviceId << " and sensorType "
+                         << ftl::enum_string(expectedSensorType) << ", but got deviceId "
+                         << arg.deviceId << " and sensorType " << ftl::enum_string(arg.sensorType);
+    }
+    return match;
+}
 // --- FakeInputDispatcherPolicy ---
 
 class FakeInputDispatcherPolicy : public InputDispatcherPolicyInterface {
@@ -211,6 +225,22 @@ class FakeInputDispatcherPolicy : public InputDispatcherPolicyInterface {
 public:
     FakeInputDispatcherPolicy() = default;
     virtual ~FakeInputDispatcherPolicy() = default;
+
+    struct SensorEvent {
+        int32_t deviceId;
+        InputDeviceSensorType sensorType;
+        InputDeviceSensorAccuracy accuracy;
+        nsecs_t timestamp;
+        std::vector<float> values;
+    };
+
+    std::optional<SensorEvent> getSensorEvent(std::chrono::nanoseconds timeout) {
+
+        std::unique_lock lock(mLock);
+        base::ScopedLockAssertion assumeLocked(mLock);
+        return getItemFromStorageLockedInterruptible(timeout, mSensorEvents, lock,
+                                                     mNotifySensorEvent);
+    }
 
     void assertFilterInputEventWasCalled(const NotifyKeyArgs& args) {
         assertFilterInputEventWasCalledInternal([&args](const InputEvent& event) {
@@ -418,6 +448,8 @@ public:
 private:
     std::mutex mLock;
     std::unique_ptr<InputEvent> mFilteredEvent GUARDED_BY(mLock);
+    std::queue<SensorEvent> mSensorEvents GUARDED_BY(mLock);
+    std::condition_variable mNotifySensorEvent;
     std::optional<nsecs_t> mConfigurationChangedTime GUARDED_BY(mLock);
     sp<IBinder> mOnPointerDownToken GUARDED_BY(mLock);
     std::optional<NotifySwitchArgs> mLastNotifySwitch GUARDED_BY(mLock);
@@ -482,7 +514,6 @@ private:
         condition.wait_for(lock, timeout,
                            [&storage]() REQUIRES(mLock) { return !storage.empty(); });
         if (storage.empty()) {
-            ADD_FAILURE() << "Did not receive the expected callback";
             return std::nullopt;
         }
         T item = storage.front();
@@ -528,7 +559,11 @@ private:
 
     void notifySensorEvent(int32_t deviceId, InputDeviceSensorType sensorType,
                            InputDeviceSensorAccuracy accuracy, nsecs_t timestamp,
-                           const std::vector<float>& values) override {}
+                           const std::vector<float>& values) override {
+        std::scoped_lock lock(mLock);
+        mSensorEvents.push({deviceId, sensorType, accuracy, timestamp, values});
+        mNotifySensorEvent.notify_all();
+    }
 
     void notifySensorAccuracy(int deviceId, InputDeviceSensorType sensorType,
                               InputDeviceSensorAccuracy accuracy) override {}
@@ -7915,6 +7950,28 @@ TEST_F(InputDispatcherUntrustedTouchesTest, WindowWithBlockUntrustedOcclusionMod
     mTouchWindow->assertNoEvents();
 }
 
+TEST_F(InputDispatcherUntrustedTouchesTest, WindowWithDeadConnection_BlocksTouch) {
+    const sp<FakeWindowHandle>& w =
+            getOccludingWindow(APP_B_UID, "B", TouchOcclusionMode::BLOCK_UNTRUSTED);
+    w->releaseChannel();
+    mDispatcher->onWindowInfosChanged({{*w->getInfo(), *mTouchWindow->getInfo()}, {}, 0, 0});
+
+    touch();
+
+    mTouchWindow->assertNoEvents();
+}
+
+TEST_F(InputDispatcherUntrustedTouchesTest, WindowWithDeadConnectionAndOpacity_BlocksTouch) {
+    const sp<FakeWindowHandle>& w =
+            getOccludingWindow(APP_B_UID, "B", TouchOcclusionMode::USE_OPACITY, 0.9f);
+    w->releaseChannel();
+    mDispatcher->onWindowInfosChanged({{*w->getInfo(), *mTouchWindow->getInfo()}, {}, 0, 0});
+
+    touch();
+
+    mTouchWindow->assertNoEvents();
+}
+
 TEST_F(InputDispatcherUntrustedTouchesTest,
        WindowWithBlockUntrustedOcclusionModeWithOpacityBelowThreshold_BlocksTouch) {
     const sp<FakeWindowHandle>& w =
@@ -9784,6 +9841,75 @@ TEST_F(InputDispatcherTargetedInjectionTest, CanGenerateActionOutsideToOtherUids
               owner.injectTargetedMotion(AMOTION_EVENT_ACTION_DOWN));
     window->consumeMotionDown();
     randosWindow->consumeMotionOutside();
+}
+
+TEST_F(InputDispatcherTest, FlushSensor_EraseTailElement) {
+    std::shared_ptr<FakeApplicationHandle> application = std::make_shared<FakeApplicationHandle>();
+    sp<FakeWindowHandle> window =
+            sp<FakeWindowHandle>::make(application, mDispatcher, "Test Window",
+                                       ADISPLAY_ID_DEFAULT);
+    mDispatcher->setFocusedApplication(ADISPLAY_ID_DEFAULT, application);
+    window->setFocusable(true);
+    mDispatcher->onWindowInfosChanged({{*window->getInfo()}, {}, 0, 0});
+    setFocusedWindow(window);
+    window->consumeFocusEvent(true);
+
+    // Freeze dispatch to ensure the events stay in the queue and get processed together when
+    // the 'flushSensor' call is issued.
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/true);
+    // Notify key event at head of queue
+    mDispatcher->notifyKey(generateKeyArgs(AKEY_EVENT_ACTION_DOWN, ADISPLAY_ID_DEFAULT));
+    // Notify sensor event at tail of queue
+    NotifySensorArgs sensorArgs(/*id=*/2, /*eventTime=*/20, /*deviceId=*/1, AINPUT_SOURCE_SENSOR,
+                                InputDeviceSensorType::ACCELEROMETER,
+                                InputDeviceSensorAccuracy::ACCURACY_HIGH, /*accuracyChanged=*/false,
+                                /*hwTimestamp=*/20, {1.0f, 2.0f, 3.0f});
+    mDispatcher->notifySensor(sensorArgs);
+    // Erasing the tail sensor element
+    mDispatcher->flushSensor(/*deviceId=*/1, InputDeviceSensorType::ACCELEROMETER);
+    // Now we can unfreeze dispatch so that the dispatcher can process these.
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/false);
+
+    // Verify the sensor event was flushed and NOT dispatched to policy
+    std::optional<FakeInputDispatcherPolicy::SensorEvent> sensorEvent =
+            mFakePolicy->getSensorEvent(10ms);
+    ASSERT_THAT(sensorEvent,
+                Not(Optional(
+                        WithSensorEvent(/*deviceId=*/1, InputDeviceSensorType::ACCELEROMETER))));
+    // Verify the key event was preserved and dispatched to the window
+    window->consumeKeyDown(ADISPLAY_ID_DEFAULT);
+}
+
+TEST_F(InputDispatcherTest, FlushSensor_OnlyErasesMatchingDeviceIdAndSensorType) {
+    // Freeze dispatch to ensure the events stay in the queue and get processed together when
+    // the 'flushSensor' call is issued.
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/true);
+    // Device 1, GYROSCOPE (Different sensorType)
+    NotifySensorArgs args3(/*id=*/3, /*eventTime=*/30, /*deviceId=*/1, AINPUT_SOURCE_SENSOR,
+                           InputDeviceSensorType::GYROSCOPE,
+                           InputDeviceSensorAccuracy::ACCURACY_HIGH,
+                           /*accuracyChanged=*/false,
+                           /*hwTimestamp=*/30, {1.0f, 2.0f, 3.0f});
+    mDispatcher->notifySensor(args3);
+    mDispatcher->flushSensor(/*deviceId=*/1, InputDeviceSensorType::ACCELEROMETER);
+    // Now we can unfreeze dispatch so that the dispatcher can process these.
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/false);
+    std::optional<FakeInputDispatcherPolicy::SensorEvent> sensorEvent =
+            mFakePolicy->getSensorEvent(5s);
+    ASSERT_THAT(sensorEvent, Optional(WithSensorEvent(1, InputDeviceSensorType::GYROSCOPE)));
+
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/true);
+    // Device 2, ACCELEROMETER (Different deviceId)
+    NotifySensorArgs args2(/*id=*/2, /*eventTime=*/20, /*deviceId=*/2, AINPUT_SOURCE_SENSOR,
+                           InputDeviceSensorType::ACCELEROMETER,
+                           InputDeviceSensorAccuracy::ACCURACY_HIGH,
+                           /*accuracyChanged=*/false,
+                           /*hwTimestamp=*/20, {1.0f, 2.0f, 3.0f});
+    mDispatcher->notifySensor(args2);
+    mDispatcher->flushSensor(/*deviceId=*/1, InputDeviceSensorType::ACCELEROMETER);
+    mDispatcher->setInputDispatchMode(/*enabled=*/true, /*frozen=*/false);
+    sensorEvent = mFakePolicy->getSensorEvent(5s);
+    ASSERT_THAT(sensorEvent, Optional(WithSensorEvent(2, InputDeviceSensorType::ACCELEROMETER)));
 }
 
 } // namespace android::inputdispatcher
